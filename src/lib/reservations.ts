@@ -1,4 +1,5 @@
-import { Prisma, PrismaClient } from "@prisma/client";
+import crypto from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { prisma } from "./db";
 import {
   ConflictError,
@@ -6,11 +7,6 @@ import {
   NotFoundError,
   ReservationExpiredError,
 } from "./errors";
-
-// A client that can run raw queries — either the top-level PrismaClient or a
-// transaction client. Used so the sweep can run standalone (cron) or inside the
-// reserve transaction (lazy cleanup).
-type RawClient = Pick<PrismaClient, "$executeRaw" | "$queryRaw">;
 
 const DEFAULT_TTL_MINUTES = 10;
 
@@ -63,26 +59,38 @@ function toDTO(r: ReservationWithRelations): ReservationDTO {
   };
 }
 
+async function loadReservation(
+  id: string,
+): Promise<ReservationWithRelations | null> {
+  return prisma.reservation.findUnique({
+    where: { id },
+    include: reservationInclude,
+  });
+}
+
+async function loadReservationDTO(id: string): Promise<ReservationDTO> {
+  const reservation = await prisma.reservation.findUniqueOrThrow({
+    where: { id },
+    include: reservationInclude,
+  });
+  return toDTO(reservation);
+}
+
 /**
  * Release every PENDING reservation whose hold has expired, returning the units
  * to available stock. Optionally scoped to a single stock row.
  *
- * This is a single atomic statement: data-modifying CTEs claim the expired
- * reservations (status -> RELEASED) and decrement the stock counters based on
- * *exactly* the rows claimed. Because the claim and the decrement happen in one
- * statement, a concurrent confirm/release can never double-count a unit.
- *
+ * One atomic statement: data-modifying CTEs claim the expired reservations
+ * (status -> RELEASED) and decrement the stock counters from *exactly* the rows
+ * claimed, so a concurrent confirm/release can never double-count a unit.
  * Returns the number of reservations released.
  */
 export async function releaseExpiredReservations(
-  client: RawClient = prisma,
   stockId?: string,
 ): Promise<number> {
-  const scope = stockId
-    ? Prisma.sql`AND "stockId" = ${stockId}`
-    : Prisma.empty;
+  const scope = stockId ? Prisma.sql`AND "stockId" = ${stockId}` : Prisma.empty;
 
-  const rows = await client.$queryRaw<{ released: number }[]>`
+  const rows = await prisma.$queryRaw<{ released: number }[]>`
     WITH released AS (
       UPDATE "Reservation"
       SET status = 'RELEASED', "releasedAt" = now(), "updatedAt" = now()
@@ -110,15 +118,24 @@ export async function releaseExpiredReservations(
 /**
  * Reserve `quantity` units of a product in a warehouse for the configured TTL.
  *
- * Concurrency guarantee: the hold is taken with a single conditional UPDATE
- *   UPDATE "Stock" SET reserved = reserved + qty
- *   WHERE id = ? AND total - reserved >= qty
- * Postgres takes a row lock for the UPDATE, so two simultaneous requests for the
- * last unit are serialized; the predicate is re-evaluated against the committed
- * row, so the loser updates 0 rows and gets a 409. No app-level lock needed.
+ * Concurrency guarantee — the hold is taken and the reservation row created in a
+ * SINGLE statement:
  *
- * Throws NotFoundError (404) if the product/warehouse pair has no stock row, or
- * InsufficientStockError (409) if there isn't enough available.
+ *   WITH upd AS (
+ *     UPDATE "Stock" SET reserved = reserved + qty
+ *     WHERE id = ? AND total - reserved >= qty      -- the predicate prevents oversell
+ *     RETURNING id
+ *   )
+ *   INSERT INTO "Reservation" (...) SELECT ... FROM upd RETURNING id
+ *
+ * Postgres row-locks the UPDATE, so two simultaneous requests for the last unit
+ * serialize; the loser's predicate fails, `upd` is empty, the INSERT inserts
+ * nothing, and we return a 409. Because it's one statement the lock is held for
+ * a single round-trip — no interactive transaction, no connection held across
+ * awaits (which is what caused P2028 timeouts under load).
+ *
+ * Throws NotFoundError (404) if there's no stock row, InsufficientStockError
+ * (409) if there isn't enough available.
  */
 export async function createReservation(input: {
   productId: string;
@@ -126,144 +143,121 @@ export async function createReservation(input: {
   quantity: number;
 }): Promise<ReservationDTO> {
   const { productId, warehouseId, quantity } = input;
+
+  const stock = await prisma.stock.findUnique({
+    where: { productId_warehouseId: { productId, warehouseId } },
+    select: { id: true },
+  });
+  if (!stock) {
+    throw new NotFoundError("No stock for this product in this warehouse");
+  }
+
+  // Free any expired holds on this stock first, so an expired reservation never
+  // blocks a fresh one (lazy cleanup at the point of contention).
+  await releaseExpiredReservations(stock.id);
+
+  const id = crypto.randomUUID();
   const expiresAt = new Date(Date.now() + ttlMinutes() * 60_000);
 
-  const reservation = await prisma.$transaction(async (tx) => {
-    const stock = await tx.stock.findUnique({
-      where: { productId_warehouseId: { productId, warehouseId } },
-      select: { id: true },
-    });
-    if (!stock) {
-      throw new NotFoundError("No stock for this product in this warehouse");
-    }
-
-    // Free any expired holds on this stock first, so an expired reservation
-    // never blocks a fresh one (lazy cleanup at the point of contention).
-    await releaseExpiredReservations(tx, stock.id);
-
-    // Atomic, race-free hold.
-    const affected = await tx.$executeRaw`
+  const inserted = await prisma.$queryRaw<{ id: string }[]>`
+    WITH upd AS (
       UPDATE "Stock"
       SET reserved = reserved + ${quantity}, "updatedAt" = now()
       WHERE id = ${stock.id} AND total - reserved >= ${quantity}
-    `;
-    if (affected === 0) {
-      throw new InsufficientStockError();
-    }
+      RETURNING id
+    )
+    INSERT INTO "Reservation" (
+      id, "stockId", quantity, status, "expiresAt", "createdAt", "updatedAt"
+    )
+    SELECT ${id}, id, ${quantity}, 'PENDING'::"ReservationStatus", ${expiresAt}, now(), now()
+    FROM upd
+    RETURNING id
+  `;
 
-    const created = await tx.reservation.create({
-      data: { stockId: stock.id, quantity, expiresAt },
-      include: reservationInclude,
-    });
-    return created;
-  });
+  if (inserted.length === 0) {
+    throw new InsufficientStockError();
+  }
 
-  return toDTO(reservation);
+  return loadReservationDTO(id);
 }
 
 /**
  * Confirm a reservation (payment succeeded): the held units are permanently
- * sold, so both `total` and `reserved` are decremented (available is unchanged
- * since those units were never available).
- *
- * The status transition is itself an atomic conditional UPDATE, so two
- * concurrent confirms can't both decrement the stock — exactly one claims it.
+ * sold, so both `total` and `reserved` are decremented in one atomic statement
+ * that also claims the reservation. Concurrent confirms can't both decrement —
+ * only the one whose conditional UPDATE matches a PENDING row wins.
  *
  * - Already CONFIRMED  -> returns the reservation (idempotent success).
  * - RELEASED / expired -> ReservationExpiredError (410).
  * - Unknown id         -> NotFoundError (404).
  */
 export async function confirmReservation(id: string): Promise<ReservationDTO> {
-  return prisma.$transaction(async (tx) => {
-    // Claim the reservation: only a PENDING, non-expired row transitions.
-    const claimed = await tx.$executeRaw`
+  const affected = await prisma.$executeRaw`
+    WITH claimed AS (
       UPDATE "Reservation"
       SET status = 'CONFIRMED', "confirmedAt" = now(), "updatedAt" = now()
       WHERE id = ${id} AND status = 'PENDING' AND "expiresAt" > now()
-    `;
+      RETURNING "stockId", quantity
+    )
+    UPDATE "Stock" s
+    SET total = total - c.quantity,
+        reserved = reserved - c.quantity,
+        "updatedAt" = now()
+    FROM claimed c
+    WHERE s.id = c."stockId"
+  `;
 
-    if (claimed === 0) {
-      // Didn't claim it — work out why for the right status code.
-      const existing = await tx.reservation.findUnique({
-        where: { id },
-        include: reservationInclude,
-      });
-      if (!existing) throw new NotFoundError("Reservation not found");
-      if (existing.status === "CONFIRMED") return toDTO(existing); // idempotent
-      if (existing.status === "RELEASED") {
-        throw new ReservationExpiredError("Reservation is no longer active");
-      }
-      // Still PENDING but past expiry: release the hold now and report 410.
-      await releaseExpiredReservations(tx, existing.stockId);
-      throw new ReservationExpiredError();
+  if (affected === 0) {
+    const existing = await loadReservation(id);
+    if (!existing) throw new NotFoundError("Reservation not found");
+    if (existing.status === "CONFIRMED") return toDTO(existing); // idempotent
+    if (existing.status === "RELEASED") {
+      throw new ReservationExpiredError("Reservation is no longer active");
     }
+    // Still PENDING but past expiry: release the hold now and report 410.
+    await releaseExpiredReservations(existing.stockId);
+    throw new ReservationExpiredError();
+  }
 
-    const reservation = await tx.reservation.findUniqueOrThrow({
-      where: { id },
-      include: reservationInclude,
-    });
-
-    // Permanently remove the sold units.
-    await tx.$executeRaw`
-      UPDATE "Stock"
-      SET total = total - ${reservation.quantity},
-          reserved = reserved - ${reservation.quantity},
-          "updatedAt" = now()
-      WHERE id = ${reservation.stockId}
-    `;
-
-    return toDTO(reservation);
-  });
+  return loadReservationDTO(id);
 }
 
 /**
  * Release a reservation early (payment failed or user cancelled): the held units
- * return to available stock.
+ * return to available stock, in one atomic claim-and-decrement statement.
  *
  * - Already RELEASED  -> returns the reservation (idempotent success).
  * - Already CONFIRMED -> ConflictError (409): a completed sale can't be released.
  * - Unknown id        -> NotFoundError (404).
  */
 export async function releaseReservation(id: string): Promise<ReservationDTO> {
-  return prisma.$transaction(async (tx) => {
-    // Claim regardless of expiry — releasing an expired-but-unswept hold is fine.
-    const claimed = await tx.$executeRaw`
+  const affected = await prisma.$executeRaw`
+    WITH claimed AS (
       UPDATE "Reservation"
       SET status = 'RELEASED', "releasedAt" = now(), "updatedAt" = now()
       WHERE id = ${id} AND status = 'PENDING'
-    `;
+      RETURNING "stockId", quantity
+    )
+    UPDATE "Stock" s
+    SET reserved = s.reserved - c.quantity, "updatedAt" = now()
+    FROM claimed c
+    WHERE s.id = c."stockId"
+  `;
 
-    if (claimed === 0) {
-      const existing = await tx.reservation.findUnique({
-        where: { id },
-        include: reservationInclude,
-      });
-      if (!existing) throw new NotFoundError("Reservation not found");
-      if (existing.status === "RELEASED") return toDTO(existing); // idempotent
-      throw new ConflictError("Reservation is already confirmed");
-    }
+  if (affected === 0) {
+    const existing = await loadReservation(id);
+    if (!existing) throw new NotFoundError("Reservation not found");
+    if (existing.status === "RELEASED") return toDTO(existing); // idempotent
+    throw new ConflictError("Reservation is already confirmed");
+  }
 
-    const reservation = await tx.reservation.findUniqueOrThrow({
-      where: { id },
-      include: reservationInclude,
-    });
-
-    // Return the held units to available stock.
-    await tx.$executeRaw`
-      UPDATE "Stock"
-      SET reserved = reserved - ${reservation.quantity}, "updatedAt" = now()
-      WHERE id = ${reservation.stockId}
-    `;
-
-    return toDTO(reservation);
-  });
+  return loadReservationDTO(id);
 }
 
 /** Fetch a single reservation as a DTO, or null if it doesn't exist. */
-export async function getReservation(id: string): Promise<ReservationDTO | null> {
-  const reservation = await prisma.reservation.findUnique({
-    where: { id },
-    include: reservationInclude,
-  });
+export async function getReservation(
+  id: string,
+): Promise<ReservationDTO | null> {
+  const reservation = await loadReservation(id);
   return reservation ? toDTO(reservation) : null;
 }
