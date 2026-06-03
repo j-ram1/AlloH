@@ -6,7 +6,7 @@ eyeing the same SKU. Decrement at payment time → oversell; decrement at
 add-to-cart → phantom stock-outs. The answer is a **reservation**: a short,
 time-boxed hold that is either *confirmed* (sold) or *released* (back to the pool).
 
-- **Live demo:** _<add Vercel URL after deploy>_
+- **Live demo:** https://allo-5ql881ei6-ramj-s-projects.vercel.app
 - **Stack:** Next.js (App Router) · TypeScript · Prisma 7 · Neon (Postgres) · Zod · Tailwind
 
 ---
