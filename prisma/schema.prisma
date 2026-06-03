@@ -1,0 +1,98 @@
+// Allo — inventory & reservation data model
+//
+// Core idea: a Stock row holds a denormalised pair of counters per
+// (product, warehouse):
+//   total    = physical units that exist
+//   reserved = units currently held by PENDING reservations
+//   available (derived) = total - reserved
+//
+// Reserving = `reserved += qty` (units held, not yet sold).
+// Confirming = `total -= qty; reserved -= qty` (a held unit is sold and leaves).
+// Releasing = `reserved -= qty` (the hold is dropped; units become available again).
+//
+// Correctness under concurrency is enforced by an atomic conditional UPDATE
+// (`... WHERE total - reserved >= qty`) — see src/lib/reservations.ts.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  // Prisma 7: the connection URL no longer lives here. The runtime client uses
+  // a driver adapter (see src/lib/db.ts) and `prisma migrate` reads the URL from
+  // prisma.config.ts (datasource.url).
+  provider = "postgresql"
+}
+
+enum ReservationStatus {
+  PENDING
+  CONFIRMED
+  RELEASED
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  sku         String   @unique
+  name        String
+  description String?
+  stocks      Stock[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Warehouse {
+  id        String   @id @default(cuid())
+  code      String   @unique
+  name      String
+  stocks    Stock[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Stock {
+  id           String        @id @default(cuid())
+  product      Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId    String
+  warehouse    Warehouse     @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  warehouseId  String
+  total        Int           @default(0) // total physical units
+  reserved     Int           @default(0) // units held by PENDING reservations
+  reservations Reservation[]
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  // One stock row per product per warehouse.
+  @@unique([productId, warehouseId])
+  @@index([productId])
+  @@index([warehouseId])
+}
+
+model Reservation {
+  id          String            @id @default(cuid())
+  stock       Stock             @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId     String
+  quantity    Int
+  status      ReservationStatus @default(PENDING)
+  expiresAt   DateTime
+  confirmedAt DateTime?
+  releasedAt  DateTime?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  // Drives the expiry sweep: "find PENDING reservations past expiresAt".
+  @@index([status, expiresAt])
+  @@index([stockId])
+}
+
+// Stores the original response for an Idempotency-Key so retries are replayed
+// rather than re-executed. See src/lib/idempotency.ts.
+model IdempotencyKey {
+  key         String   @id
+  scope       String // e.g. "POST /api/reservations"
+  requestHash String // hash of the request body — detects key reuse with a different payload
+  statusCode  Int
+  response    Json
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
+}
