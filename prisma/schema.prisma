@@ -86,13 +86,17 @@ model Reservation {
 
 // Stores the original response for an Idempotency-Key so retries are replayed
 // rather than re-executed. See src/lib/idempotency.ts.
+//
+// A row is first inserted "in-flight" (statusCode/response null) to claim the
+// key under concurrency, then filled in once the handler succeeds.
 model IdempotencyKey {
-  key         String   @id
+  key         String    @id
   scope       String // e.g. "POST /api/reservations"
-  requestHash String // hash of the request body — detects key reuse with a different payload
-  statusCode  Int
-  response    Json
-  createdAt   DateTime @default(now())
+  requestHash String // hash of scope + body — detects key reuse with a different payload
+  statusCode  Int? // null while in-flight
+  response    Json? // null while in-flight
+  createdAt   DateTime  @default(now())
+  completedAt DateTime?
 
   @@index([createdAt])
 }
